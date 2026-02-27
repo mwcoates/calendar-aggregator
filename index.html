@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Calendar Aggregator</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <!-- Google Identity Services -->
+  <script src="https://accounts.google.com/gsi/client"></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useRef, useCallback } = React;
+
+    const CLIENT_ID = "3248984313-rqu238rmt8q72qrhvsja9mk2kcmchers.apps.googleusercontent.com";
+    const SCOPES = "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/userinfo.profile email";
+
+    // ── helpers ───────────────────────────────────────────────────────────────
+    function parseISODate(s) { try { return new Date(s); } catch { return null; } }
+    function fmt(dateStr) {
+      const d = parseISODate(dateStr);
+      if (!d || isNaN(d)) return dateStr;
+      return d.toLocaleString([], { month:"short", day:"numeric", hour:"2-digit", minute:"2-digit" });
+    }
+    function sameEvent(a, b) {
+      return a.title?.toLowerCase() === b.title?.toLowerCase() &&
+        a.startDate?.slice(0,16) === b.startDate?.slice(0,16);
+    }
+    function daysInMonth(y, m) { return new Date(y, m+1, 0).getDate(); }
+    function firstDayOfMonth(y, m) { return new Date(y, m, 1).getDay(); }
+    function extractCalendarId(url) {
+      try {
+        const u = new URL(url);
+        const cid = u.searchParams.get("cid");
+        if (cid) { try { return atob(cid); } catch { return cid; } }
+        const src = u.searchParams.get("src");
+        if (src) return src;
+      } catch {}
+      if (url.includes("@") && !url.includes(" ")) return url.trim();
+      return null;
+    }
+
+    // ── Debug Log ─────────────────────────────────────────────────────────────
+    function useDebugLog() {
+      const [logs, setLogs] = useState([]);
+      const log = useCallback((level, msg, data) => {
+        setLogs(l => [...l, { ts: new Date().toISOString(), level, msg, data }]);
+      }, []);
+      const clear = () => setLogs([]);
+      return { logs, log, clear };
+    }
+
+    // ── Google Auth (GSI) ─────────────────────────────────────────────────────
+    function useGoogleAuth() {
+      const [token, setToken] = useState(null);
+      const [user, setUser] = useState(null);
+      const [loading, setLoading] = useState(false);
+      const [error, setError] = useState(null);
+
+      const signIn = () => {
+        setLoading(true); setError(null);
+        const client = window.google.accounts.oauth2.initTokenClient({
+          client_id: CLIENT_ID,
+          scope: SCOPES,
+          callback: async (resp) => {
+            if (resp.error) { setError(resp.error); setLoading(false); return; }
+            setToken(resp.access_token);
+            try {
+              const r = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+                headers: { Authorization: `Bearer ${resp.access_token}` }
+              });
+              setUser(await r.json());
+            } catch {}
+            setLoading(false);
+          },
+        });
+        client.requestAccessToken({ prompt: "select_account" });
+      };
+
+      const signOut = () => {
+        if (token) window.google?.accounts?.oauth2?.revoke(token);
+        setToken(null); setUser(null);
+      };
+      const debugLogin = () => { setToken("debug"); setUser({ name: "Debug User", picture: null }); };
+      return { token, user, loading, error, signIn, signOut, debugLogin };
+    }
+
+    // ── Claude vision extract ─────────────────────────────────────────────────
+    async function extractEventsFromImage(base64, mediaType, log) {
+      log("info", "📤 Sending image to Claude API", { mediaType, base64Length: base64.length });
+      let res;
+      try {
+        res = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: "claude-sonnet-4-20250514",
+            max_tokens: 4096,
+            messages: [{
+              role: "user",
+              content: [
+                { type: "image", source: { type: "base64", media_type: mediaType, data: base64 }},
+                { type: "text", text: `Extract all calendar events from this image. Return ONLY a JSON array (no markdown, no extra text) with objects: title (string), startDate (ISO 8601, guess year ${new Date().getFullYear()} if missing), endDate (ISO 8601 or null), location (string or null), notes (string or null). If time missing use 09:00. Example: [{"title":"Meeting","startDate":"2025-03-10T09:00:00","endDate":"2025-03-10T10:00:00","location":null,"notes":null}]` }
+              ]
+            }]
+          })
+        });
+      } catch (e) { log("error", "🔴 Network error", { message: e.message }); throw e; }
+
+      log("info", `📥 API response status: ${res.status}`);
+      const data = await res.json();
+      log("info", "📦 Raw API response", data);
+      if (!res.ok) throw new Error(data?.error?.message || JSON.stringify(data));
+      const textBlock = data.content?.find(b => b.type === "text");
+      if (!textBlock) throw new Error("No text block returned");
+      log("info", "📝 Raw text from Claude", { text: textBlock.text });
+      const cleaned = textBlock.text.replace(/```json|```/g, "").trim();
+      let events;
+      try {
+        events = JSON.parse(cleaned);
+        log("success", `✅ Parsed ${events.length} event(s)`, events);
+      } catch (parseErr) {
+        log("warn", "⚠️ JSON truncated, attempting partial recovery…", { message: parseErr.message });
+        const matches = [...cleaned.matchAll(/\{[^{}]*"title"[^{}]*\}/g)];
+        const recovered = [];
+        for (const m of matches) { try { recovered.push(JSON.parse(m[0])); } catch {} }
+        if (recovered.length > 0) {
+          log("success", `✅ Recovered ${recovered.length} event(s)`, recovered);
+          events = recovered;
+        } else {
+          log("error", "🔴 JSON parse failed", { raw: cleaned, message: parseErr.message });
+          throw parseErr;
+        }
+      }
+      return events;
+    }
+
+    // ── Google Calendar import ────────────────────────────────────────────────
+    async function importGoogleCalendar(calendarId, token, log) {
+      log("info", `📅 Fetching Google Calendar: ${calendarId}`);
+      const now = new Date();
+      const oneYearAgo = new Date(now); oneYearAgo.setFullYear(now.getFullYear() - 1);
+      const oneYearAhead = new Date(now); oneYearAhead.setFullYear(now.getFullYear() + 1);
+      const params = new URLSearchParams({
+        timeMin: oneYearAgo.toISOString(), timeMax: oneYearAhead.toISOString(),
+        singleEvents: "true", orderBy: "startTime", maxResults: "250",
+      });
+      const res = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${params}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = await res.json();
+      if (!res.ok) { log("error", "🔴 Calendar API error", data); throw new Error(data?.error?.message || `HTTP ${res.status}`); }
+      const events = (data.items || []).map(item => ({
+        title: item.summary || "(No title)",
+        startDate: item.start?.dateTime || (item.start?.date ? item.start.date + "T09:00:00" : null),
+        endDate: item.end?.dateTime || (item.end?.date ? item.end.date + "T09:00:00" : null),
+        location: item.location || null,
+        notes: item.description || null,
+      }));
+      log("success", `✅ Fetched ${events.length} event(s)`, events);
+      return events;
+    }
+
+    // ── Debug Panel ───────────────────────────────────────────────────────────
+    function DebugPanel({ logs, onClear }) {
+      const colors = { info:"text-blue-300", success:"text-green-400", error:"text-red-400", warn:"text-yellow-400" };
+      return (
+        <div className="bg-gray-950 rounded-2xl p-4 font-mono text-xs text-gray-300">
+          <div className="flex items-center justify-between mb-3">
+            <span className="text-gray-400 font-semibold uppercase text-xs">Debug Log</span>
+            <button onClick={onClear} className="text-gray-500 hover:text-gray-300">Clear</button>
+          </div>
+          {logs.length === 0 ? <div className="text-gray-600 italic">No activity yet.</div> :
+            <div className="space-y-2 max-h-96 overflow-auto">
+              {logs.map((l, i) => (
+                <div key={i} className="border-b border-gray-800 pb-2">
+                  <div className="flex gap-2"><span className="text-gray-600">{l.ts.slice(11,23)}</span><span className={colors[l.level]}>{l.msg}</span></div>
+                  {l.data !== undefined && <pre className="mt-1 text-gray-500 whitespace-pre-wrap break-all pl-2 border-l border-gray-800">{typeof l.data === "string" ? l.data : JSON.stringify(l.data, null, 2)}</pre>}
+                </div>
+              ))}
+            </div>
+          }
+        </div>
+      );
+    }
+
+    // ── Event Modal ───────────────────────────────────────────────────────────
+    function EventModal({ event, onSave, onDelete, onClose }) {
+      const [form, setForm] = useState({ ...event });
+      const set = k => e => setForm(f => ({ ...f, [k]: e.target.value }));
+      return (
+        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+          <div className="bg-white rounded-2xl shadow-2xl p-6 w-full max-w-md">
+            <h3 className="text-lg font-semibold mb-4">Edit Event</h3>
+            <div className="space-y-3">
+              <input className="w-full border rounded-lg px-3 py-2" placeholder="Title" value={form.title||""} onChange={set("title")} />
+              <div className="grid grid-cols-2 gap-2">
+                <div><label className="text-xs text-gray-500">Start</label>
+                  <input type="datetime-local" className="w-full border rounded-lg px-3 py-2 text-sm" value={(form.startDate||"").slice(0,16)} onChange={e => setForm(f=>({...f, startDate: e.target.value+":00"}))} /></div>
+                <div><label className="text-xs text-gray-500">End</label>
+                  <input type="datetime-local" className="w-full border rounded-lg px-3 py-2 text-sm" value={(form.endDate||"").slice(0,16)} onChange={e => setForm(f=>({...f, endDate: e.target.value+":00"}))} /></div>
+              </div>
+              <input className="w-full border rounded-lg px-3 py-2" placeholder="Location" value={form.location||""} onChange={set("location")} />
+              <textarea className="w-full border rounded-lg px-3 py-2 text-sm" rows={3} placeholder="Notes" value={form.notes||""} onChange={set("notes")} />
+            </div>
+            <div className="flex gap-2 mt-5">
+              <button onClick={() => onSave(form)} className="flex-1 bg-blue-600 text-white rounded-lg py-2 font-medium hover:bg-blue-700">Save</button>
+              <button onClick={() => onDelete(event.id)} className="px-4 bg-red-50 text-red-600 rounded-lg py-2 hover:bg-red-100">Delete</button>
+              <button onClick={onClose} className="px-4 bg-gray-100 rounded-lg py-2 hover:bg-gray-200">Cancel</button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ── Calendar Views ────────────────────────────────────────────────────────
+    function MonthlyView({ events, onEventClick }) {
+      const now = new Date();
+      const [year, setYear] = useState(now.getFullYear());
+      const [month, setMonth] = useState(now.getMonth());
+      const days = daysInMonth(year, month);
+      const firstDay = firstDayOfMonth(year, month);
+      const cells = Array(firstDay).fill(null).concat(Array.from({length:days},(_,i)=>i+1));
+      const eventsOnDay = d => events.filter(ev => { const ed = parseISODate(ev.startDate); return ed && ed.getFullYear()===year && ed.getMonth()===month && ed.getDate()===d; });
+      const prev = () => month===0 ? (setMonth(11), setYear(y=>y-1)) : setMonth(m=>m-1);
+      const next = () => month===11 ? (setMonth(0), setYear(y=>y+1)) : setMonth(m=>m+1);
+      return (
+        <div>
+          <div className="flex items-center justify-between mb-4">
+            <button onClick={prev} className="p-2 hover:bg-gray-100 rounded-lg">‹</button>
+            <span className="font-semibold text-gray-700">{new Date(year,month,1).toLocaleString([],{month:"long",year:"numeric"})}</span>
+            <button onClick={next} className="p-2 hover:bg-gray-100 rounded-lg">›</button>
+          </div>
+          <div className="grid grid-cols-7 gap-px bg-gray-200 rounded-xl overflow-hidden text-sm">
+            {["Sun","Mon","Tue","Wed","Thu","Fri","Sat"].map(d=><div key={d} className="bg-gray-50 text-center text-xs font-medium text-gray-500 py-2">{d}</div>)}
+            {cells.map((d,i) => (
+              <div key={i} className={`bg-white min-h-16 p-1 ${d===now.getDate()&&month===now.getMonth()&&year===now.getFullYear()?"ring-2 ring-inset ring-blue-400":""}`}>
+                {d && <><div className="text-xs text-gray-400 mb-1">{d}</div>
+                  {eventsOnDay(d).map(ev=><div key={ev.id} onClick={()=>onEventClick(ev)} className={`text-xs rounded px-1 mb-0.5 truncate cursor-pointer ${ev.source==="gcal"?"bg-green-100 text-green-800 hover:bg-green-200":"bg-blue-100 text-blue-800 hover:bg-blue-200"}`}>{ev.title}</div>)}</>}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    function WeeklyView({ events, onEventClick }) {
+      const [weekStart, setWeekStart] = useState(() => { const d=new Date(); d.setDate(d.getDate()-d.getDay()); d.setHours(0,0,0,0); return d; });
+      const days = Array.from({length:7},(_,i)=>{ const d=new Date(weekStart); d.setDate(d.getDate()+i); return d; });
+      const hours = Array.from({length:24},(_,i)=>i);
+      const evOnDay = d => events.filter(ev=>{ const ed=parseISODate(ev.startDate); return ed&&ed.toDateString()===d.toDateString(); });
+      const prev = () => { const d=new Date(weekStart); d.setDate(d.getDate()-7); setWeekStart(d); };
+      const next = () => { const d=new Date(weekStart); d.setDate(d.getDate()+7); setWeekStart(d); };
+      return (
+        <div>
+          <div className="flex items-center justify-between mb-4">
+            <button onClick={prev} className="p-2 hover:bg-gray-100 rounded-lg">‹</button>
+            <span className="font-semibold text-gray-700">{days[0].toLocaleDateString([],{month:"short",day:"numeric"})} – {days[6].toLocaleDateString([],{month:"short",day:"numeric",year:"numeric"})}</span>
+            <button onClick={next} className="p-2 hover:bg-gray-100 rounded-lg">›</button>
+          </div>
+          <div className="overflow-auto max-h-96 border rounded-xl">
+            <div className="grid" style={{gridTemplateColumns:"3rem repeat(7,1fr)"}}>
+              <div/>
+              {days.map(d=><div key={String(d)} className="text-center text-xs font-medium text-gray-500 py-2 border-b sticky top-0 bg-white">{d.toLocaleDateString([],{weekday:"short"})} {d.getDate()}</div>)}
+              {hours.map(h=><React.Fragment key={h}>
+                <div className="text-xs text-gray-400 pr-1 text-right pt-1 border-t">{h===0?"":h+":00"}</div>
+                {days.map(d=>{ const evs=evOnDay(d).filter(ev=>{const ed=parseISODate(ev.startDate);return ed&&ed.getHours()===h;}); return (
+                  <div key={String(d)+h} className="border-t border-l min-h-8 p-0.5">
+                    {evs.map(ev=><div key={ev.id} onClick={()=>onEventClick(ev)} className={`text-xs rounded px-1 cursor-pointer truncate ${ev.source==="gcal"?"bg-green-100 text-green-800":"bg-blue-100 text-blue-800"}`}>{ev.title}</div>)}
+                  </div>
+                );})}</React.Fragment>)}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function ListView({ events, onEventClick }) {
+      const sorted = [...events].sort((a,b)=>new Date(a.startDate)-new Date(b.startDate));
+      if (!sorted.length) return <div className="text-center text-gray-400 py-12">No events yet. Upload a screenshot or import a Google Calendar.</div>;
+      return (
+        <div className="space-y-2 max-h-96 overflow-auto pr-1">
+          {sorted.map(ev=>(
+            <div key={ev.id} onClick={()=>onEventClick(ev)} className="flex items-start gap-3 p-3 bg-white border rounded-xl hover:border-blue-300 cursor-pointer transition-colors">
+              <div className={`flex-shrink-0 w-2 h-2 rounded-full mt-2 ${ev.source==="gcal"?"bg-green-500":"bg-blue-500"}`}/>
+              <div className="flex-1 min-w-0">
+                <div className="font-medium text-gray-800 truncate">{ev.title}</div>
+                <div className="text-sm text-gray-500">{fmt(ev.startDate)}{ev.endDate?` → ${fmt(ev.endDate)}`:""}</div>
+                {ev.location && <div className="text-xs text-gray-400">📍 {ev.location}</div>}
+              </div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    // ── Main App ──────────────────────────────────────────────────────────────
+    function App() {
+      const { token, user, loading, error, signIn, signOut, debugLogin } = useGoogleAuth();
+      const [events, setEvents] = useState([]);
+      const [tab, setTab] = useState("month");
+      const [uploading, setUploading] = useState(false);
+      const [uploadStatus, setUploadStatus] = useState(null);
+      const [editing, setEditing] = useState(null);
+      const [syncStatus, setSyncStatus] = useState(null);
+      const [calLink, setCalLink] = useState(null);
+      const [dragOver, setDragOver] = useState(false);
+      const [showDebug, setShowDebug] = useState(false);
+      const [calUrl, setCalUrl] = useState("");
+      const [importing, setImporting] = useState(false);
+      const { logs, log, clear } = useDebugLog();
+      const fileRef = useRef();
+
+      const processFiles = useCallback(async (files) => {
+        setUploading(true); setUploadStatus(null);
+        let totalAdded = 0;
+        for (const file of files) {
+          const mediaType = file.type || "image/png";
+          log("info", `📁 Processing: ${file.name}`, { size: file.size, type: mediaType });
+          let base64;
+          try {
+            base64 = await new Promise((res, rej) => {
+              const r = new FileReader();
+              r.onload = () => res(r.result.split(",")[1]);
+              r.onerror = () => rej(new Error("FileReader failed"));
+              r.readAsDataURL(file);
+            });
+          } catch (e) { log("error", "🔴 File read failed", { message: e.message }); setUploadStatus({ ok:false, msg:`File read failed: ${e.message}` }); setUploading(false); return; }
+          let extracted;
+          try { extracted = await extractEventsFromImage(base64, mediaType, log); }
+          catch (e) { setUploadStatus({ ok:false, msg:`API error: ${e.message}` }); setUploading(false); return; }
+          let added = 0;
+          setEvents(prev => { let m=[...prev]; for (const ev of extracted) { if (!m.some(e=>sameEvent(e,ev))) { m.push({...ev,id:crypto.randomUUID(),source:"screenshot"}); added++; } } return m; });
+          await new Promise(r=>setTimeout(r,0));
+          totalAdded += added;
+          log("info", `➕ Added ${added}, skipped ${extracted.length-added} duplicates`);
+        }
+        setUploadStatus({ ok:true, msg:`Done! Added ${totalAdded} event(s).` });
+        setUploading(false);
+      }, [log]);
+
+      const handleImportGCal = async () => {
+        if (!calUrl.trim()) return;
+        if (token === "debug") { setUploadStatus({ ok:false, msg:"Google Calendar import requires real sign-in." }); return; }
+        const calId = extractCalendarId(calUrl.trim());
+        if (!calId) { setUploadStatus({ ok:false, msg:"Couldn't extract a calendar ID from that URL." }); return; }
+        setImporting(true); setUploadStatus(null);
+        try {
+          const extracted = await importGoogleCalendar(calId, token, log);
+          let added = 0;
+          setEvents(prev => { let m=[...prev]; for (const ev of extracted) { if (!m.some(e=>sameEvent(e,ev))) { m.push({...ev,id:crypto.randomUUID(),source:"gcal"}); added++; } } return m; });
+          await new Promise(r=>setTimeout(r,0));
+          setUploadStatus({ ok:true, msg:`Imported ${extracted.length} events (${added} new).` });
+          setCalUrl("");
+        } catch (e) { setUploadStatus({ ok:false, msg:`Import failed: ${e.message}` }); }
+        setImporting(false);
+      };
+
+      const handleDrop = e => { e.preventDefault(); setDragOver(false); processFiles([...e.dataTransfer.files].filter(f=>f.type.startsWith("image/"))); };
+      const saveEvent = u => { setEvents(ev=>ev.map(e=>e.id===u.id?u:e)); setEditing(null); };
+      const deleteEvent = id => { setEvents(ev=>ev.filter(e=>e.id!==id)); setEditing(null); };
+
+      const syncToGoogle = async () => {
+        if (!token || token==="debug") { alert("Sync not available in debug mode."); return; }
+        setSyncStatus("syncing");
+        try {
+          const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+          const calRes = await fetch("https://www.googleapis.com/calendar/v3/calendars", {
+            method:"POST", headers:{ Authorization:`Bearer ${token}`, "Content-Type":"application/json" },
+            body: JSON.stringify({ summary:"My Aggregated Calendar", timeZone: tz })
+          });
+          const cal = await calRes.json();
+          for (const ev of events) {
+            const start = ev.startDate ? { dateTime:new Date(ev.startDate).toISOString(), timeZone:tz } : { date:new Date().toISOString().slice(0,10) };
+            const end = ev.endDate ? { dateTime:new Date(ev.endDate).toISOString(), timeZone:tz } : start;
+            await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events`, {
+              method:"POST", headers:{ Authorization:`Bearer ${token}`, "Content-Type":"application/json" },
+              body: JSON.stringify({ summary:ev.title, start, end, location:ev.location||undefined, description:ev.notes||undefined })
+            });
+          }
+          setCalLink(`https://calendar.google.com/calendar/r?cid=${encodeURIComponent(cal.id)}`);
+          setSyncStatus("done");
+        } catch { setSyncStatus("error"); }
+      };
+
+      if (!token) return (
+        <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl p-10 max-w-sm w-full text-center">
+            <div className="text-5xl mb-4">📅</div>
+            <h1 className="text-2xl font-bold text-gray-800 mb-2">Calendar Aggregator</h1>
+            <p className="text-gray-500 mb-8">Import calendar screenshots or Google Calendars → merge into one</p>
+            {error && <div className="bg-red-50 text-red-600 text-sm rounded-xl p-3 mb-4">⚠️ {error}</div>}
+            <button onClick={signIn} disabled={loading} className="w-full flex items-center justify-center gap-3 border border-gray-300 rounded-xl py-3 px-4 hover:bg-gray-50 font-medium transition-colors disabled:opacity-50">
+              {loading ? "⏳ Signing in…" : <><svg width="20" height="20" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>Sign in with Google</>}
+            </button>
+            <button onClick={debugLogin} className="w-full mt-3 border border-dashed border-gray-300 rounded-xl py-2.5 text-sm text-gray-400 hover:bg-gray-50 hover:text-gray-600 transition-colors">
+              🛠 Debug Login (skip auth)
+            </button>
+          </div>
+        </div>
+      );
+
+      return (
+        <div className="min-h-screen bg-gray-50">
+          <div className="bg-white border-b px-6 py-3 flex items-center justify-between">
+            <div className="flex items-center gap-2 font-semibold text-gray-800">
+              <span className="text-xl">📅</span> Calendar Aggregator
+              {token==="debug" && <span className="text-xs bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded-full">debug mode</span>}
+            </div>
+            <div className="flex items-center gap-3">
+              <button onClick={()=>setShowDebug(s=>!s)} className={`text-sm px-3 py-1 rounded-lg border transition-colors ${showDebug?"bg-gray-900 text-green-400 border-gray-700":"bg-gray-100 text-gray-500 border-gray-200 hover:bg-gray-200"}`}>
+                🛠 Debug {logs.length>0 && <span className="ml-1 bg-green-500 text-white text-xs rounded-full px-1.5">{logs.length}</span>}
+              </button>
+              {user && <div className="flex items-center gap-2 text-sm text-gray-600">
+                {user.picture && <img src={user.picture} className="w-7 h-7 rounded-full" alt="" />}
+                {user.name}
+              </div>}
+              <button onClick={signOut} className="text-sm text-gray-500 hover:text-gray-800">Sign out</button>
+            </div>
+          </div>
+
+          <div className="max-w-4xl mx-auto p-6 space-y-6">
+            {showDebug && <DebugPanel logs={logs} onClear={clear} />}
+
+            <div onDragOver={e=>{e.preventDefault();setDragOver(true)}} onDragLeave={()=>setDragOver(false)} onDrop={handleDrop}
+              onClick={()=>!uploading&&fileRef.current?.click()}
+              className={`border-2 border-dashed rounded-2xl p-8 text-center transition-colors cursor-pointer ${dragOver?"border-blue-400 bg-blue-50":"border-gray-300 hover:border-blue-300 hover:bg-gray-50"}`}>
+              <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={e=>processFiles([...e.target.files])} />
+              {uploading ? <div className="text-blue-600 font-medium animate-pulse">🔍 Analyzing screenshot(s)…</div> :
+                <><div className="text-3xl mb-2">📸</div>
+                <div className="font-medium text-gray-700">Drop calendar screenshots here or click to upload</div>
+                <div className="text-sm text-gray-400 mt-1">Supports any calendar format — Google, Apple, Outlook, handwritten, etc.</div></>}
+            </div>
+
+            <div className="bg-white rounded-2xl border p-5">
+              <div className="font-medium text-gray-800 mb-1">Import from Google Calendar</div>
+              <div className="text-sm text-gray-500 mb-3">Paste a Google Calendar share link or calendar ID</div>
+              <div className="flex gap-2">
+                <input className="flex-1 border rounded-xl px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
+                  placeholder="https://calendar.google.com/calendar/u/0?cid=... or xyz@group.calendar.google.com"
+                  value={calUrl} onChange={e=>setCalUrl(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleImportGCal()} />
+                <button onClick={handleImportGCal} disabled={importing||!calUrl.trim()}
+                  className={`px-5 py-2 rounded-xl font-medium text-white text-sm ${importing||!calUrl.trim()?"bg-gray-300 cursor-not-allowed":"bg-green-600 hover:bg-green-700"}`}>
+                  {importing?"Importing…":"Import"}
+                </button>
+              </div>
+            </div>
+
+            {uploadStatus && (
+              <div className={`rounded-xl px-4 py-3 text-sm font-medium ${uploadStatus.ok?"bg-green-50 text-green-700 border border-green-200":"bg-red-50 text-red-700 border border-red-200"}`}>
+                {uploadStatus.ok?"✅":"❌"} {uploadStatus.msg}
+              </div>
+            )}
+
+            <div className="bg-white rounded-2xl shadow-sm border p-6">
+              <div className="flex items-center justify-between mb-4">
+                <div className="flex gap-1 bg-gray-100 rounded-xl p-1">
+                  {[["month","Month"],["week","Week"],["list","List"]].map(([v,l])=>(
+                    <button key={v} onClick={()=>setTab(v)} className={`px-4 py-1.5 rounded-lg text-sm font-medium transition-colors ${tab===v?"bg-white shadow text-blue-600":"text-gray-500 hover:text-gray-700"}`}>{l}</button>
+                  ))}
+                </div>
+                <span className="text-sm text-gray-500">{events.length} event{events.length!==1?"s":""}</span>
+              </div>
+              {tab==="month" && <MonthlyView events={events} onEventClick={setEditing} />}
+              {tab==="week" && <WeeklyView events={events} onEventClick={setEditing} />}
+              {tab==="list" && <ListView events={events} onEventClick={setEditing} />}
+            </div>
+
+            {events.length > 0 && (
+              <div className="bg-white rounded-2xl shadow-sm border p-5 flex items-center justify-between">
+                <div>
+                  <div className="font-medium text-gray-800">Sync to Google Calendar</div>
+                  <div className="text-sm text-gray-500">Push all {events.length} events to a new shared calendar</div>
+                  {calLink && <a href={calLink} target="_blank" rel="noreferrer" className="text-sm text-blue-600 hover:underline">Open in Google Calendar →</a>}
+                </div>
+                <button onClick={syncToGoogle} disabled={syncStatus==="syncing"}
+                  className={`px-5 py-2.5 rounded-xl font-medium text-white transition-colors ${syncStatus==="syncing"?"bg-gray-400 cursor-not-allowed":syncStatus==="done"?"bg-green-500 hover:bg-green-600":"bg-blue-600 hover:bg-blue-700"}`}>
+                  {syncStatus==="syncing"?"Syncing…":syncStatus==="done"?"✓ Synced!":syncStatus==="error"?"Retry":"Sync Now"}
+                </button>
+              </div>
+            )}
+          </div>
+          {editing && <EventModal event={editing} onSave={saveEvent} onDelete={deleteEvent} onClose={()=>setEditing(null)} />}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
